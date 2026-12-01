@@ -304,7 +304,7 @@
           <div id="t_listaInfo" class="no-print" style="display:none;margin-top:6px;padding:8px 10px;background:var(--accent-dim);border-radius:3px;font-size:12px;line-height:1.5;max-width:420px;"></div>
         </div>
         <div class="field"><label>Cliente (CRM)</label>
-          <input id="t_cliente" list="crmClientes" style="width:260px;" placeholder="Buscar cliente del CRM o escribir nombre" oninput="onTarifaClienteInput()" onfocus="loadCrmClientes()">
+          <input id="t_cliente" list="crmClientes" autocomplete="off" style="width:260px;" placeholder="Buscar cliente del CRM o escribir nombre" oninput="onTarifaClienteInput()" onfocus="loadCrmClientes(true)">
           <datalist id="crmClientes"></datalist>
           <div id="t_clienteInfo" style="font-size:11px;color:#888;margin-top:3px;"></div>
         </div>
@@ -489,7 +489,7 @@
 <div class="modal-bg no-print" id="asigModal" onclick="if(event.target===this) closeAsignarCliente()">
   <div class="modal">
     <h3>Vincular tarifa a un cliente del CRM</h3>
-    <div class="field"><label>Cliente</label><input id="a_cliente" list="crmClientes" placeholder="Buscar cliente del CRM" style="width:100%;"></div>
+    <div class="field"><label>Cliente</label><input id="a_cliente" list="crmClientes" autocomplete="off" placeholder="Buscar cliente del CRM" style="width:100%;"></div>
     <p class="hint" id="a_info"></p>
     <div class="modal-actions">
       <button class="btn secondary" onclick="closeAsignarCliente()">Cancelar</button>
@@ -1479,10 +1479,11 @@ async function downloadTarifaPDF(){
 }
 
 // ---- Clientes del CRM (tabla clientes) ----
-let CRM_CLIENTES = null, crmClienteSel = null;
+let CRM_CLIENTES = null, crmClienteSel = null, crmClientesAt = 0;
 const crmLabel = c => `${c.nombre}${c.ciudad ? ' · '+c.ciudad : ''} (#${c.id})`;
-async function loadCrmClientes(){
-  if(CRM_CLIENTES) return;
+async function loadCrmClientes(refrescar){
+  if(CRM_CLIENTES && !(refrescar && Date.now() - crmClientesAt > 20000)) return;
+  crmClientesAt = Date.now();
   try{
     CRM_CLIENTES = await sbGet("clientes?select=id,nombre,ciudad,email,contacto,linea_negocio&order=nombre.asc");
     document.getElementById("crmClientes").innerHTML = CRM_CLIENTES.map(c=>`<option value="${crmLabel(c).replace(/"/g,'&quot;')}"></option>`).join("");
@@ -1496,6 +1497,7 @@ function onTarifaClienteInput(){
     const iguales = (CRM_CLIENTES||[]).filter(x=>x.nombre.trim().toLowerCase() === el.value.trim().toLowerCase());
     if(iguales.length === 1) c = iguales[0];
   }
+  if(!c && el.value.trim().length >= 3 && Date.now() - crmClientesAt > 20000){ loadCrmClientes(true).then(()=>onTarifaClienteInput()); }
   if(c){ crmClienteSel = c; if(el.value !== c.nombre) el.value = c.nombre; }
   else if(!crmClienteSel || el.value !== crmClienteSel.nombre){ crmClienteSel = null; }
   const info = document.getElementById("t_clienteInfo");
@@ -1509,7 +1511,7 @@ function onTarifaClienteInput(){
 let asigLogId = null;
 async function openAsignarCliente(id){
   asigLogId = id;
-  await loadCrmClientes();
+  await loadCrmClientes(true);
   const r = (await sbGet(`pricing_tarifa_log?id=eq.${id}&select=cliente`))[0] || {};
   const el = document.getElementById("a_cliente");
   // si el nombre coincide con un cliente del CRM, lo propone
@@ -1553,6 +1555,12 @@ async function subirPdfCliente(clienteId, doc, filename){
 // Registra la tarifa en la bitácora y devuelve el id del registro
 async function logTarifa(result){
   const { filename, data, head, body, groups, textCols, columnStyles } = result;
+  // red de seguridad: si no se eligió de la lista pero el nombre coincide exacto con un cliente del CRM, se vincula
+  if(!crmClienteSel && data.cliente){
+    crmClientesAt = 0; await loadCrmClientes(true);
+    const iguales = (CRM_CLIENTES||[]).filter(x=>x.nombre.trim().toLowerCase() === data.cliente.trim().toLowerCase());
+    if(iguales.length === 1){ crmClienteSel = iguales[0]; onTarifaClienteInput(); }
+  }
   const rows = await sbPost("pricing_tarifa_log", {
       business_line: CURRENT_BRAND,
       lista_id: data.lista.id,
