@@ -355,7 +355,10 @@
     <div class="card">
       <div class="toolbar">
         <h3>2 · Costos por producto</h3>
-        <button class="btn" onclick="saveCostPrices()">Guardar costos por producto</button>
+        <div style="display:flex;gap:10px;align-items:flex-end;">
+          <div class="field"><label>Tarifa vigente desde</label><input type="date" id="cost_vigencia" style="width:150px;"></div>
+          <button class="btn" onclick="saveCostPrices()">Guardar costos por producto</button>
+        </div>
       </div>
       <p style="font-size:12px;color:#888;margin-bottom:10px;" id="costPricesHelp"></p>
       <div style="overflow-x:auto;">
@@ -478,6 +481,21 @@
   </section>
   </div>
 </main>
+
+<div class="modal-bg no-print" id="histModal" onclick="if(event.target===this) closeHistModal()">
+  <div class="modal">
+    <h3 id="histTitle">Historial de costos</h3>
+    <table><thead><tr><th>Vigente desde</th><th>Costo</th><th>Nota</th><th></th></tr></thead><tbody id="histBody"></tbody></table>
+    <div class="row" style="margin-top:14px;">
+      <div class="field"><label>Vigente desde</label><input type="date" id="h_fecha" style="width:150px;"></div>
+      <div class="field"><label>Costo</label><input type="number" step="0.0001" id="h_costo" style="width:100px;"></div>
+      <div class="field" style="flex:1;"><label>Nota</label><input id="h_nota" placeholder="ej. Tarifa julio 2027"></div>
+      <button class="btn secondary" onclick="addHistEntry()">+ Agregar</button>
+    </div>
+    <p class="hint" style="margin-top:8px;">La calculadora usa siempre el costo con la fecha más nueva.</p>
+    <div class="modal-actions"><button class="btn" onclick="closeHistModal()">Cerrar</button></div>
+  </div>
+</div>
 
 <div class="modal-bg no-print" id="mailModal" onclick="if(event.target===this) closeMailModal()">
   <div class="modal">
@@ -1869,6 +1887,15 @@ async function loadCalculadora(){
   }catch(e){ showMsg("Error cargando costos: "+e.message, "err"); COST_PARAMS = []; }
   const activos = PRODUCTS.filter(p=>p.activo);
   PROD_COSTS = {};
+  COST_HIST = {};
+  if(activos.length){
+    try{
+      const hs = await sbGet(`pricing_cost_history?producto_id=in.(${activos.map(p=>p.id).join(',')})&order=vigente_desde.desc`);
+      hs.forEach(h=>{ (COST_HIST[h.producto_id] = COST_HIST[h.producto_id] || []).push(h); });
+    }catch(e){ console.warn("No se pudo cargar el historial de costos", e); }
+  }
+  const fv = document.getElementById("cost_vigencia");
+  if(fv && !fv.value) fv.value = new Date().toISOString().slice(0,10);
   if(productParams().length && activos.length){
     try{
       const rows = await sbGet(`pricing_product_costs?producto_id=in.(${activos.map(p=>p.id).join(',')})`);
@@ -1889,7 +1916,7 @@ async function loadCalculadora(){
   const pp = productParams();
   const warn = '<span style="color:#a4302a;">revisar</span>';
   document.getElementById("costPricesHelp").textContent = esRiet()
-    ? 'Precio de costo en €/kg. Los kilos por saco salen de "Presentación (kg)" y los sacos por pallet de "Un/pallet" de cada producto.'
+    ? 'Precio de costo en €/kg. Al guardar, cada costo cambiado queda en el historial con la fecha "Tarifa vigente desde"; la calculadora usa siempre la tarifa más nueva de cada producto. Kilos por saco y sacos por pallet salen de cada producto.'
     : 'Precio de costo y etiqueta en € por unidad. Las unidades por caja y por pallet salen de cada producto y se usan para repartir los costos por pallet y por caja.';
   document.getElementById("costPricesHead").innerHTML = `<tr>
     <th>Código</th><th>Producto</th>
@@ -1905,7 +1932,7 @@ async function loadCalculadora(){
       ${esRiet()
         ? `<td>${kgSaco(p) || warn}</td><td>${p.unidades_pallet ? Number(p.unidades_pallet) : warn}</td><td>${kgPallet(p) || '—'}</td>`
         : `<td>${p.unidades_caja ? Number(p.unidades_caja) : warn}</td><td>${p.unidades_pallet ? Number(p.unidades_pallet) : warn}</td>`}
-      <td>${inp(`pc_${p.id}`, p.precio_costo, 95)}</td>
+      <td style="white-space:nowrap;">${inp(`pc_${p.id}`, p.precio_costo, 95)}${histBadge(p)}</td>
       ${pp.map(c=>{
         const pc = (PROD_COSTS[p.id]||{})[c.clave] || {};
         return `<td style="vertical-align:top;">${inp(`ppc_${p.id}_${c.clave}`, pc.valor, 80)}${c.con_nota ? `<br><input type="text" id="ppn_${p.id}_${c.clave}" value="${(pc.nota||'').replace(/"/g,'&quot;')}" placeholder="cálculo..." style="width:130px;margin-top:4px;font-size:11px;padding:5px 6px;">` : ''}</td>`;
@@ -2039,18 +2066,79 @@ async function persistCostParams(){
     }
   }
 }
+// Cada costo cambiado se guarda en el historial con la fecha "Tarifa vigente desde".
+// El costo vigente del producto lo actualiza la base (siempre el de fecha más nueva).
+let lastCostosNoVigentes = 0;
 async function persistCostPrices(){
-  let n = 0;
+  lastCostosNoVigentes = 0;
+  const fecha = (document.getElementById("cost_vigencia") || {}).value || new Date().toISOString().slice(0,10);
+  const rows = [];
   for(const p of PRODUCTS.filter(x=>x.activo)){
     const v = currentCostPrice(p);
     const orig = (p.precio_costo===null||p.precio_costo===undefined) ? null : Number(p.precio_costo);
-    if(v !== orig){
-      await sbPatch("pricing_products", p.id, {precio_costo: v, updated_at: new Date().toISOString()});
-      p.precio_costo = v; n++;
-    }
+    if(v === orig) continue;
+    if(v === null){ await sbPatch("pricing_products", p.id, {precio_costo: null, updated_at: new Date().toISOString()}); p.precio_costo = null; continue; }
+    rows.push({producto_id: p.id, costo: v, vigente_desde: fecha, nota: `Tarifa ${fmtMesAnio(fecha)}`});
   }
-  return n;
+  if(rows.length){
+    await upsertHist(rows);
+    const fresh = await sbGet(`pricing_products?id=in.(${rows.map(r=>r.producto_id).join(',')})&select=id,precio_costo`);
+    let viejos = 0;
+    fresh.forEach(f=>{ const p = PRODUCTS.find(x=>x.id===f.id); if(p) p.precio_costo = f.precio_costo; });
+    rows.forEach(r=>{ const f = fresh.find(x=>x.id===r.producto_id); if(f && Number(f.precio_costo)!==r.costo) viejos++; });
+    lastCostosNoVigentes = viejos;
+  }
+  return rows.length;
 }
+// ---- Historial de costos (pricing_cost_history). El costo vigente = fecha más nueva (lo sincroniza un trigger) ----
+let COST_HIST = {}; // producto_id -> [{vigente_desde, costo, nota}] ordenado del más nuevo al más viejo
+const fmtMesAnio = d => { const [y,m] = String(d).split('-'); return `${m}/${y}`; };
+function histBadge(p){
+  const h = COST_HIST[p.id] || [];
+  const lbl = h.length ? `desde ${fmtMesAnio(h[0].vigente_desde)}` : 'sin historial';
+  const prev = h[1] ? ` · antes ${Number(h[1].costo).toFixed(2)}` : '';
+  return `<div style="font-size:10.5px;color:#888;margin-top:3px;">${lbl}${prev} · <a href="#" onclick="openHistModal('${p.id}');return false;" style="color:var(--accent);">historial (${h.length})</a></div>`;
+}
+let histProductId = null;
+function openHistModal(pid){
+  histProductId = pid;
+  const p = PRODUCTS.find(x=>x.id===pid);
+  document.getElementById("histTitle").textContent = `Historial de costos · ${p ? p.codigo_producto+' '+p.nombre_producto : ''}`;
+  renderHist();
+  document.getElementById("h_fecha").value = document.getElementById("cost_vigencia").value || new Date().toISOString().slice(0,10);
+  document.getElementById("h_costo").value = ""; document.getElementById("h_nota").value = "";
+  document.getElementById("histModal").classList.add("open");
+}
+function closeHistModal(){ document.getElementById("histModal").classList.remove("open"); }
+function renderHist(){
+  const h = COST_HIST[histProductId] || [];
+  document.getElementById("histBody").innerHTML = h.length ? h.map((x,i)=>`<tr${i===0?' style="font-weight:600;"':''}>
+    <td>${new Date(x.vigente_desde+"T00:00:00").toLocaleDateString('es-ES')}${i===0?' <span class="badge enviado">vigente</span>':''}</td>
+    <td>${Number(x.costo).toFixed(4).replace(/0{1,2}$/,'')} €</td><td>${x.nota||''}</td>
+    <td><button class="btn secondary" style="padding:4px 8px;font-size:11px;" onclick="deleteHistEntry('${x.id}')">Eliminar</button></td></tr>`).join("")
+    : `<tr><td colspan="4" style="color:#999;text-align:center;">Sin historial todavía.</td></tr>`;
+}
+async function addHistEntry(){
+  const fecha = document.getElementById("h_fecha").value, costo = document.getElementById("h_costo").value;
+  if(!fecha || costo===""){ showMsg("Poné fecha y costo.", "err"); return; }
+  try{
+    await upsertHist([{producto_id: histProductId, costo: Number(costo), vigente_desde: fecha, nota: document.getElementById("h_nota").value.trim() || null}]);
+    await loadAll(); renderHist();
+    showMsg("Costo agregado al historial.");
+  }catch(e){ showMsg("Error: "+e.message, "err"); }
+}
+async function deleteHistEntry(id){
+  if(!confirm("¿Eliminar este costo del historial? Si era el vigente, pasa a regir el anterior.")) return;
+  try{ await sbDel("pricing_cost_history", id); await loadAll(); renderHist(); showMsg("Costo eliminado del historial."); }
+  catch(e){ showMsg("Error: "+e.message, "err"); }
+}
+async function upsertHist(rows){
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/pricing_cost_history?on_conflict=producto_id,vigente_desde`, {
+    method: "POST", headers: Object.assign({}, headers, {"Prefer": "resolution=merge-duplicates,return=representation"}), body: JSON.stringify(rows)
+  });
+  if(!r.ok) throw new Error(await r.text());
+}
+
 // Guarda los costos por producto que cambiaron (upsert por producto + costo)
 async function persistProductCosts(){
   const pp = productParams();
@@ -2090,7 +2178,9 @@ async function saveCostPrices(){
   try{
     const n = await persistCostPrices();
     const m = await persistProductCosts();
-    showMsg((n || m) ? `Costos guardados (${n} precio(s) de costo, ${m} costo(s) por producto).` : "No había cambios para guardar.");
+    if(n || m) await loadCalculadora();
+    const aviso = lastCostosNoVigentes ? ` Ojo: ${lastCostosNoVigentes} quedaron en el historial pero no son los vigentes, porque esos productos ya tienen una tarifa con fecha más nueva.` : '';
+    showMsg((n || m) ? `Costos guardados (${n} precio(s) de costo con fecha ${fmtMesAnio(document.getElementById("cost_vigencia").value)}, ${m} costo(s) por producto).${aviso}` : "No había cambios para guardar.", aviso ? "err" : "ok");
   }catch(e){ showMsg("Error guardando precios de costo: "+e.message, "err"); }
 }
 
