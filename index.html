@@ -303,7 +303,11 @@
           <select id="t_lista" class="list-select" onchange="onTarifaListaChange()"></select>
           <div id="t_listaInfo" class="no-print" style="display:none;margin-top:6px;padding:8px 10px;background:var(--accent-dim);border-radius:3px;font-size:12px;line-height:1.5;max-width:420px;"></div>
         </div>
-        <div class="field"><label>Nombre del cliente</label><input id="t_cliente" style="width:220px;" oninput="renderTarifaPreview()"></div>
+        <div class="field"><label>Cliente (CRM)</label>
+          <input id="t_cliente" list="crmClientes" style="width:260px;" placeholder="Buscar cliente del CRM o escribir nombre" oninput="onTarifaClienteInput()" onfocus="loadCrmClientes()">
+          <datalist id="crmClientes"></datalist>
+          <div id="t_clienteInfo" style="font-size:11px;color:#888;margin-top:3px;"></div>
+        </div>
         <div class="field"><label>Fecha</label><input id="t_fecha" type="date" oninput="renderTarifaPreview()"></div>
         <div class="field"><label>Cliente exterior</label>
           <div style="display:flex;align-items:center;height:37px;">
@@ -1462,6 +1466,40 @@ async function downloadTarifaPDF(){
   }
 }
 
+// ---- Clientes del CRM (tabla clientes) ----
+let CRM_CLIENTES = null, crmClienteSel = null;
+const crmLabel = c => `${c.nombre}${c.ciudad ? ' · '+c.ciudad : ''} (#${c.id})`;
+async function loadCrmClientes(){
+  if(CRM_CLIENTES) return;
+  try{
+    CRM_CLIENTES = await sbGet("clientes?select=id,nombre,ciudad,email,contacto,linea_negocio&order=nombre.asc");
+    document.getElementById("crmClientes").innerHTML = CRM_CLIENTES.map(c=>`<option value="${crmLabel(c).replace(/"/g,'&quot;')}"></option>`).join("");
+  }catch(e){ CRM_CLIENTES = []; console.warn("No se pudieron cargar los clientes del CRM", e); }
+}
+function onTarifaClienteInput(){
+  const el = document.getElementById("t_cliente");
+  const c = (CRM_CLIENTES||[]).find(x=>crmLabel(x) === el.value);
+  if(c){ crmClienteSel = c; el.value = c.nombre; }
+  else if(!crmClienteSel || el.value !== crmClienteSel.nombre){ crmClienteSel = null; }
+  const info = document.getElementById("t_clienteInfo");
+  info.innerHTML = crmClienteSel
+    ? `<span style="color:#2e7d5b;">✓ Cliente del CRM</span>${crmClienteSel.email ? ' · '+crmClienteSel.email : ''} — la tarifa se guarda en su ficha`
+    : (el.value.trim() ? 'No vinculado al CRM (solo queda en la bitácora)' : '');
+  renderTarifaPreview();
+}
+
+// Guarda el PDF en la carpeta del cliente (bucket clientes-archivos del CRM) y devuelve la ruta
+async function subirPdfCliente(clienteId, doc, filename){
+  const ruta = `${clienteId}/listas-precios/${Date.now()}_${filename.replace(/[^\w.\-]+/g,'_')}`;
+  const r = await fetch(`${SUPABASE_URL}/storage/v1/object/clientes-archivos/${ruta}`, {
+    method: "POST",
+    headers: { "apikey": SUPABASE_ANON_KEY, "Authorization": "Bearer " + SUPABASE_ANON_KEY, "x-session-token": headers["x-session-token"] || "", "Content-Type": "application/pdf", "x-upsert": "false" },
+    body: doc.output('blob')
+  });
+  if(!r.ok) throw new Error(await r.text());
+  return ruta;
+}
+
 // Registra la tarifa en la bitácora y devuelve el id del registro
 async function logTarifa(result){
   const { filename, data, head, body, groups, textCols, columnStyles } = result;
@@ -1476,9 +1514,17 @@ async function logTarifa(result){
       producto_ids: data.selected.map(p=>p.id),
       snapshot: { encabezados: head[0], filas: body, condiciones: data.condicionesMostrar || '', grupos: groups, columnas_texto: textCols, estilos_columnas: columnStyles },
       filename,
-      estado: 'borrador'
+      estado: 'borrador',
+      cliente_id: crmClienteSel ? crmClienteSel.id : null
   });
-  return rows && rows[0] ? rows[0].id : null;
+  const id = rows && rows[0] ? rows[0].id : null;
+  if(id && crmClienteSel && result.doc){
+    try{
+      const ruta = await subirPdfCliente(crmClienteSel.id, result.doc, filename);
+      await sbPatch("pricing_tarifa_log", id, {pdf_ruta: ruta});
+    }catch(e){ showMsg("La tarifa quedó en la bitácora, pero no se pudo guardar el PDF en la ficha del cliente: "+e.message, "err"); }
+  }
+  return id;
 }
 
 // ======================================================================
@@ -1543,7 +1589,7 @@ function openMailModal(){
   const brand = BRANDS[CURRENT_BRAND];
   const cliente = document.getElementById("t_cliente").value.trim();
   const nombreLista = (idioma==='en' && lista.nombre_lista_en) ? lista.nombre_lista_en : lista.nombre_lista;
-  fillMailModal({ marca: CURRENT_BRAND, idioma, cliente, nombreLista });
+  fillMailModal({ marca: CURRENT_BRAND, idioma, cliente: (crmClienteSel && crmClienteSel.contacto) || cliente, nombreLista, destinatario: crmClienteSel && crmClienteSel.email ? crmClienteSel.email : "" });
 }
 function closeMailModal(){ document.getElementById("mailModal").classList.remove("open"); }
 
