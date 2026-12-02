@@ -482,6 +482,22 @@
         <p>Cada vez que descargues un PDF desde "Generar Tarifa" va a quedar registrado acá.</p>
       </div>
     </div>
+    <div class="card">
+      <div class="toolbar">
+        <h3>Bitácora de agentes comerciales</h3>
+        <button class="btn secondary" onclick="loadComisionLog()">↻ Actualizar</button>
+      </div>
+      <table>
+        <thead><tr>
+          <th>Fecha generación</th><th>Agente comercial</th><th>Lista sobre la que se calculó</th><th style="text-align:right;">% comisión</th><th style="text-align:right;">Productos</th><th>Estado</th><th>Archivo</th><th></th>
+        </tr></thead>
+        <tbody id="comisionLogBody"></tbody>
+      </table>
+      <div id="comisionLogEmpty" style="display:none;" class="empty-state">
+        <h3>Todavía no hay hojas de agente comercial para esta marca</h3>
+        <p>Cada vez que descargues o envíes una hoja desde "Agente comercial" va a quedar registrada acá.</p>
+      </div>
+    </div>
   </section>
   </div>
 </main>
@@ -1619,7 +1635,7 @@ async function openMailModalLog(id){
   }catch(e){ showMsg(e.message, "err"); }
 }
 
-// Enviar la hoja de comisiones del agente comercial (no se registra en la bitácora)
+// Enviar la hoja de comisiones del agente comercial (se registra en la bitácora de agentes comerciales)
 function openMailModalComision(){
   const listaId = document.getElementById("c_lista").value;
   if(!listaId || comSelectedIds.size===0){ showMsg("Elegí una lista y al menos un producto antes de enviar.", "err"); return; }
@@ -1657,11 +1673,15 @@ async function sendTarifaMail(){
   const btn = document.getElementById("m_enviar");
   btn.disabled = true; btn.textContent = "Enviando...";
   try{
-    let doc, filename, marca, logId = null;
+    let doc, filename, marca, logId = null, comLogId = null;
     if(mailContext.modo === "comision"){
       const rc = await prepareComisionPDF();
       if(!rc) throw new Error("Elegí una lista y al menos un producto.");
       doc = rc.doc; filename = rc.filename; marca = CURRENT_BRAND;
+      try{ comLogId = await logComision(rc); }catch(e){ console.warn("No se pudo registrar en la bitácora de agentes", e); }
+    }else if(mailContext.modo === "comlog"){
+      const r = mailContext.log;
+      doc = buildComisionLogDoc(r); filename = r.filename || "Agente_comercial.pdf"; marca = r.business_line; comLogId = r.id;
     }else if(mailContext.modo === "log"){
       const r = mailContext.log;
       doc = buildLogDoc(r); filename = r.filename || "Tarifa.pdf"; marca = r.business_line; logId = r.id;
@@ -1683,9 +1703,13 @@ async function sendTarifaMail(){
     });
     const d = await r.json().catch(()=>({}));
     if(!r.ok || !d.ok) throw new Error(d.error || ("Error " + r.status));
+    if(comLogId){
+      try{ await sbPatch("pricing_comision_log", comLogId, { estado: "enviado", enviado_a: to, enviado_at: new Date().toISOString() }); }catch(e){ console.warn(e); }
+    }
     closeMailModal();
     document.getElementById("m_to").value = ""; document.getElementById("m_cc").value = "";
-    showMsg(`${mailContext.modo==='comision' ? 'Hoja de agente comercial' : 'Tarifa'} enviada a ${to}.` + (logId ? " Quedó registrada en la bitácora." : ""));
+    const esCom = mailContext.modo==='comision' || mailContext.modo==='comlog';
+    showMsg(`${esCom ? 'Hoja de agente comercial' : 'Tarifa'} enviada a ${to}.` + ((logId || comLogId) ? " Quedó registrada en la bitácora." : ""));
     if(document.getElementById("panel-bitacora").classList.contains("active")) loadBitacora();
   }catch(e){
     showMsg("No se pudo enviar: " + e.message, "err");
@@ -1732,6 +1756,7 @@ async function loadBitacora(){
   }catch(e){
     tbody.innerHTML = `<tr><td colspan="7" style="color:#a4302a;">Error cargando la bitácora: ${e.message}</td></tr>`;
   }
+  loadComisionLog();
 }
 
 // Rearma el PDF de un registro de la bitácora a partir de su snapshot
@@ -1798,6 +1823,7 @@ const TX_COM = {
   rentabRetail: "Rentab. Retail %",
   pvpSinIva: "PVP sin IVA"
 };
+function esc(v){ return String(v==null?'':v).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function fmtPct(n){ return (Math.round(n*100)/100).toLocaleString('es-ES') + "%"; }
 
 function renderComisionPicker(){
@@ -1917,18 +1943,113 @@ async function prepareComisionPDF(){
   const doc = buildTarifaPDFDoc({
     brand, tx, cliente: d.nombre, listaLabel, fechaStr,
     head: [d.head], body: d.body, groups: d.groups, textCols: 3,
-    columnStyles: { 1:{cellWidth:23}, 3:{cellWidth:19}, 4:{cellWidth:16}, 7:{cellWidth:16}, 11:{fontStyle:'bold'} },
+    columnStyles: COM_COL_STYLES,
     condicionesMostrar: d.lista.condiciones_texto || '', aclaracion: d.aclaracion,
     orientation: pickOrientation(d.head), hidePago: true
   });
   const fechaForFile = d.fechaVal || new Date().toISOString().slice(0,10);
   const filename = `AGENTE_COMERCIAL_${sanitizeFilenamePart(brand.label)}_${sanitizeFilenamePart(d.nombre)}_${fechaForFile}.pdf`;
-  return {doc, filename};
+  return {doc, filename, d, listaLabel};
 }
+const COM_COL_STYLES = { 1:{cellWidth:23}, 3:{cellWidth:19}, 4:{cellWidth:16}, 7:{cellWidth:16}, 11:{fontStyle:'bold'} };
 async function downloadComisionPDF(){
   const r = await prepareComisionPDF();
   if(!r){ showMsg("Elegí una lista y al menos un producto antes de descargar.", "err"); return; }
   r.doc.save(r.filename);
+  try{
+    await logComision(r);
+    showMsg("PDF descargado y registrado en la bitácora de agentes comerciales.");
+  }catch(e){
+    showMsg("El PDF se descargó, pero no se pudo guardar en la bitácora: "+e.message, "err");
+  }
+}
+
+// ---- Bitácora de agentes comerciales (pricing_comision_log) ----
+async function logComision(r){
+  const { d, filename, listaLabel } = r;
+  const rows = await sbPost("pricing_comision_log", {
+    business_line: CURRENT_BRAND,
+    agente: d.nombre || null,
+    lista_id: d.lista.id,
+    lista_nombre: listaLabel,
+    comision_pct: d.pct,
+    fecha: d.fechaVal || null,
+    aclaracion: d.aclaracion || null,
+    producto_ids: PRODUCTS.filter(p=>comSelectedIds.has(p.id) && d.priceByProduct[p.id]!==undefined).map(p=>p.id),
+    snapshot: { encabezados: d.head, filas: d.body, grupos: d.groups, condiciones: d.lista.condiciones_texto || '' },
+    filename
+  });
+  return rows && rows[0] ? rows[0].id : null;
+}
+function buildComisionLogDoc(r){
+  const brand = BRANDS[r.business_line];
+  const tx = Object.assign({}, I18N.es, {tarifa: TX_COM.titulo, cliente: TX_COM.nombre});
+  const fechaStr = r.fecha ? new Date(r.fecha+"T00:00:00").toLocaleDateString('es-ES') : '—';
+  return buildTarifaPDFDoc({
+    brand, tx, cliente: r.agente || '', listaLabel: r.lista_nombre || '', fechaStr,
+    head: [r.snapshot.encabezados], body: r.snapshot.filas, groups: r.snapshot.grupos || null, textCols: 3,
+    columnStyles: COM_COL_STYLES, condicionesMostrar: r.snapshot.condiciones || '', aclaracion: r.aclaracion,
+    orientation: pickOrientation(r.snapshot.encabezados), hidePago: true
+  });
+}
+async function getComisionLogRow(id){
+  const rows = await sbGet(`pricing_comision_log?id=eq.${id}`);
+  if(!rows[0] || !rows[0].snapshot) throw new Error("No se encontró el detalle guardado de esta hoja.");
+  return rows[0];
+}
+async function loadComisionLog(){
+  const tbody = document.getElementById("comisionLogBody");
+  if(!tbody) return;
+  try{
+    const rows = await sbGet(`pricing_comision_log?business_line=eq.${CURRENT_BRAND}&select=id,created_at,agente,lista_nombre,comision_pct,producto_ids,estado,enviado_a,enviado_at,filename&order=created_at.desc`);
+    document.getElementById("comisionLogEmpty").style.display = rows.length ? "none" : "block";
+    tbody.innerHTML = rows.map(r=>{
+      const fechaGen = new Date(r.created_at).toLocaleString('es-ES', {dateStyle:'short', timeStyle:'short'});
+      const estado = r.estado === 'enviado'
+        ? `<span class="badge enviado">Enviado</span><div style="font-size:11px;color:#666;margin-top:3px;">${esc(r.enviado_a||'')}${r.enviado_at?'<br>'+new Date(r.enviado_at).toLocaleString('es-ES',{dateStyle:'short',timeStyle:'short'}):''}</div>`
+        : `<span class="badge web">Generado</span>`;
+      return `<tr>
+        <td>${fechaGen}</td>
+        <td>${esc(r.agente||'—')}</td>
+        <td>${esc(r.lista_nombre||'—')}</td>
+        <td style="text-align:right;font-weight:600;">${fmtPct(Number(r.comision_pct)||0)}</td>
+        <td style="text-align:right;">${(r.producto_ids||[]).length}</td>
+        <td>${estado}</td>
+        <td style="font-size:11px;color:#888;">${esc(r.filename||'')}</td>
+        <td style="white-space:nowrap;">
+          <button class="btn secondary" onclick="verComisionLogPDF('${r.id}')">Ver PDF</button>
+          <button class="btn secondary" onclick="openMailModalComisionLog('${r.id}')">${r.estado==='enviado'?'Reenviar':'Enviar'}</button>
+          <button class="btn secondary" onclick="eliminarComisionLog('${r.id}')">Eliminar</button>
+        </td>
+      </tr>`;
+    }).join("");
+  }catch(e){
+    tbody.innerHTML = `<tr><td colspan="8" style="color:#a4302a;">Error cargando la bitácora de agentes: ${esc(e.message)}</td></tr>`;
+  }
+}
+async function verComisionLogPDF(id){
+  try{ buildComisionLogDoc(await getComisionLogRow(id)).output('dataurlnewwindow'); }
+  catch(e){ showMsg("Error al regenerar el PDF: "+e.message, "err"); }
+}
+async function openMailModalComisionLog(id){
+  try{
+    const r = await getComisionLogRow(id);
+    const brand = BRANDS[r.business_line];
+    const pct = Number(r.comision_pct) || 0;
+    mailContext = { modo: "comlog", log: r };
+    document.querySelector("#mailModal h3").textContent = "Enviar hoja de agente comercial";
+    fillMailModal({
+      marca: r.business_line, idioma: "es", cliente: r.agente || "",
+      destinatario: r.enviado_a || "",
+      asunto: `${brand.label} — Agente comercial · ${r.lista_nombre||''} (comisión ${fmtPct(pct)})`,
+      cuerpo: `Te adjuntamos la lista de precios ${r.lista_nombre||''} con el detalle de la comisión del ${fmtPct(pct)} por producto. Quedamos a tu disposición para cualquier consulta.`
+    });
+  }catch(e){ showMsg(e.message, "err"); }
+}
+async function eliminarComisionLog(id){
+  if(!confirm("¿Eliminar este registro de la bitácora de agentes comerciales? Esta acción no se puede deshacer.")) return;
+  try{ await sbDel("pricing_comision_log", id); showMsg("Registro eliminado."); loadComisionLog(); }
+  catch(e){ showMsg("Error al eliminar: "+e.message, "err"); }
 }
 async function viewComisionPDF(){
   const r = await prepareComisionPDF();
